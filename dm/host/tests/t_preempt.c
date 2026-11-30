@@ -342,6 +342,49 @@ static int service_request_start(int calls) {
     printf("%s: started worker with %d service requests: starter held to its end %d, worker saw the flag %d, flag afterwards %d\n", ok ? "PASS" : "FAIL", calls, held, seen, busy);
     return ok;
 }
+// PEANUTS begin: a long-lived worker on another core (like BotW's SaveMgrThread on core 1, prio 46) woken via SignalProcessWideKey + ArbitrateUnlock whose first act is a
+// service request waits for its waker to return to guest code + a service round trip, so a busy flag set right after the wake SVC is seen and cleared by the worker (#299)
+static uint32_t wake_lk, wake_cv;
+static _Atomic int wake_done;
+static void *request_wake_work(void *arg) {
+    thr_t *t = arg; pthread_setspecific(g_keythr, t); t->host_work = &dm_host_work;
+    uint64_t r[32] = {0};
+    st32((uint64_t)&wake_lk, t->handle);
+    pthread_mutex_lock(&G); worker_ready = 1; pthread_mutex_unlock(&G);
+    r[0] = (uint64_t)&wake_lk; r[1] = (uint64_t)&wake_cv; r[2] = t->handle; r[3] = (uint64_t)-1ll;
+    svc_thread(0x1C, r);
+    st32((uint64_t)&wake_lk, 0);
+    dm_thread_service_request();
+    atomic_store(&request_seen, atomic_load(&request_busy));
+    atomic_store(&request_busy, 0);
+    atomic_store(&wake_done, 1);
+    thread_exit(t); return NULL;
+}
+static int service_request_wake(void) {
+    static thr_t t; uint64_t r[32] = {0};
+    memset(&t, 0, sizeof t);
+    pthread_cond_init(&t.cv, NULL); pthread_cond_init(&t.pcv, NULL);
+    t.prio = 46; t.core = 1; t.mask = 2; t.started = 1; t.entered = 1;
+    pthread_mutex_lock(&G); t.handle = h_new(O_THREAD, &t); t.all = g_all; g_all = &t; pthread_mutex_unlock(&G);
+    wake_lk = 0; wake_cv = 0; worker_ready = 0;
+    atomic_store(&request_busy, 0); atomic_store(&request_seen, 0); atomic_store(&wake_done, 0);
+    pthread_t w; assert(!pthread_create(&w, NULL, request_wake_work, &t));
+    for (;;) { pthread_mutex_lock(&G); int ready = worker_ready && t.wkind == 2; pthread_mutex_unlock(&G); if (ready) break; usleep(100); }
+    st32((uint64_t)&wake_lk, main_handle);
+    r[0] = (uint64_t)&wake_cv; r[1] = 1; svc_thread(0x1D, r);
+    r[0] = (uint64_t)&wake_lk; svc_thread(0x1B, r);
+    atomic_store(&request_busy, 1);   // the store the game makes right after SendMessageQueue returns
+    pthread_join(w, NULL);
+    int seen = atomic_load(&request_seen), busy = atomic_load(&request_busy), done = atomic_load(&wake_done);
+    pthread_mutex_lock(&G); g_all = t.all;
+    unsigned slot = t.handle - 0x1000; g_h[slot].type = O_FREE; g_h[slot].obj = NULL;
+    pthread_mutex_unlock(&G);
+    pthread_cond_destroy(&t.cv); pthread_cond_destroy(&t.pcv);
+    int ok = done && seen == 1 && busy == 0;
+    printf("%s: woken cross-core worker with service request: worker saw the flag %d, flag afterwards %d\n", ok ? "PASS" : "FAIL", seen, busy);
+    return ok;
+}
+// PEANUTS end
 int main(int argc, char **argv) {
     (void)argv;
     alarm(10);
@@ -354,6 +397,7 @@ int main(int argc, char **argv) {
     ok &= native_join_handoff();
     ok &= service_request_start(0);
     for (int i = 0; i < 20; i++) ok &= service_request_start(1 + i % 2);
+    for (int i = 0; i < 20; i++) ok &= service_request_wake();   // PEANUTS
     if (argc == 1) for (int kind = 0; kind <= 3; kind++) ok &= handoff_scope(kind);   // with every runnable peer checked (core_preempt), the busy peer holds the signaller by design
     for (int kind = 0; kind <= 4; kind++) if (kind != 3) {
         ok &= delayed_wake(1000, kind, 0);

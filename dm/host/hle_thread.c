@@ -200,7 +200,7 @@ void dm_thread_service_connect(void) {
 // the priority-44 main thread set the flag long before the worker ends. Held until the worker exited, main set the flag afterwards, for good, and every later slot read was refused.
 // The first request of a started thread also waits until its starter is back in guest code, then for about a service round trip; only that time gives this order on Horizon
 // too. The wait is bounded: the starter may itself wait for a peer that needs this thread, and it is no error for this thread to go first
-#define SERVICE_START_WAIT_NS 5000000
+#define SERVICE_START_WAIT_NS 200000000   // PEANUTS: raised from 5 ms to cover Android scheduler / notification-shade preemptions of a waker exiting its wake SVC (#299)
 #define SERVICE_ROUND_TRIP_NS 200000
 void dm_thread_service_request(void) {
     thr_t *me = pthread_getspecific(g_keythr);
@@ -299,6 +299,7 @@ static void note_runnable(thr_t *t) {
     t->nhand = 0;
     if (!self || self == t || t->host_owned) return;
     t->hand[t->nhand].by = self; t->hand[t->nhand++].epoch = self->hand_epoch;
+    t->start_by = self; t->start_epoch = atomic_load(&self->hand_epoch);   // PEANUTS: apply dm_thread_service_request's waker-return wait to woken workers too (BotW SaveMgrThread, SMO SaveDataThread; #299)
     for (int i = 0; i < self->nhand && t->nhand < 4; i++)
         if (self->hand[i].by != t && self->hand[i].by->hand_epoch == self->hand[i].epoch) t->hand[t->nhand++] = self->hand[i];   // only handoffs still in progress
     if (t->prio < self->prio && t->mask == 1ull << (self->core & 63) && !(self->mask & ~t->mask)) self->yield_pending = 1;   // a waker that can run on another core is not held (dm_yield_to_core_peers)
